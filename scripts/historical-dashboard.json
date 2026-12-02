@@ -1,0 +1,45 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "panels": [
+    {
+      "datasource": { "type": "postgres", "uid": "wikipulse-postgres" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT hour AS time, SUM(edit_count) AS edits FROM page_hourly WHERE $__timeFilter(hour) GROUP BY hour ORDER BY hour",
+          "refId": "A"
+        }
+      ],
+      "title": "Wikipedia edits by hour",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "postgres", "uid": "wikipulse-postgres" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 9 },
+      "id": 2,
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT title, usual_hourly_edits, p95_hourly_edits, hours_observed FROM page_summary ORDER BY usual_hourly_edits DESC LIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "title": "Pages with highest historical activity",
+      "type": "table"
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["wikipulse"],
+  "templating": { "list": [] },
+  "time": { "from": "now-7d", "to": "now" },
+  "title": "WikiPulse Historical Activity",
+  "uid": "wikipulse-history",
+  "version": 1
+}

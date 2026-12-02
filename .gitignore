@@ -1,0 +1,9 @@
+.env
+config/garage.toml
+data/
+checkpoints/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.egg-info/

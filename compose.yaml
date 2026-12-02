@@ -1,0 +1,326 @@
+services:
+  garage:
+    image: dxflrs/garage:v2.6.0
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
+    environment:
+      GARAGE_DEFAULT_ACCESS_KEY: ${GARAGE_DEFAULT_ACCESS_KEY:?Run .\scripts\setup.ps1 first}
+      GARAGE_DEFAULT_SECRET_KEY: ${GARAGE_DEFAULT_SECRET_KEY:?Run .\scripts\setup.ps1 first}
+      GARAGE_DEFAULT_BUCKET: wikipulse
+    ports:
+      - "3900:3900"
+      - "3903:3903"
+    volumes:
+      - ./config/garage.toml:/etc/garage.toml:ro
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  kafka:
+    image: apache/kafka:3.9.0
+    hostname: kafka
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    ports:
+      - "29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    entrypoint: ["/bin/bash", "-ec"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic wikipulse.recentchange --partitions 3 --replication-factor 1
+    restart: "no"
+
+  redis:
+    image: redis:7.4.2-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wikipulse}
+      POSTGRES_USER: ${POSTGRES_USER:-wikipulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run .\scripts\setup.ps1 first}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/001-wikipulse.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.8.0
+    command: ["--kafka.server=kafka:9092"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9308:9308"
+    restart: unless-stopped
+
+  metrics-exporter:
+    build: .
+    command: ["python", "-m", "wikipulse.metrics"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./scripts/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - metrics-exporter
+      - kafka-exporter
+    restart: unless-stopped
+
+  spark-batch:
+    build:
+      context: .
+      args:
+        INSTALL_SPARK: "1"
+    profiles: ["batch"]
+    command: ["python", "-m", "wikipulse.batch"]
+    environment: &spark-environment
+      GARAGE_DEFAULT_ACCESS_KEY: ${GARAGE_DEFAULT_ACCESS_KEY:?Run .\scripts\setup.ps1 first}
+      GARAGE_DEFAULT_SECRET_KEY: ${GARAGE_DEFAULT_SECRET_KEY:?Run .\scripts\setup.ps1 first}
+      S3_ENDPOINT: http://garage:3900
+      WIKIPULSE_BUCKET: wikipulse
+      POSTGRES_URL: postgresql://${POSTGRES_USER:-wikipulse}:${POSTGRES_PASSWORD:?Run .\scripts\setup.ps1 first}@postgres:5432/${POSTGRES_DB:-wikipulse}
+      SPARK_LOCAL_IP: 127.0.0.1
+      SPARK_SHUFFLE_PARTITIONS: 4
+    volumes:
+      - ./data:/data
+    mem_limit: 3g
+    depends_on:
+      garage:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  spark-stream:
+    build:
+      context: .
+      args:
+        INSTALL_SPARK: "1"
+    profiles: ["stream"]
+    command: ["python", "-m", "wikipulse.stream"]
+    environment:
+      <<: *spark-environment
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: wikipulse.recentchange
+      KAFKA_STARTING_OFFSETS: earliest
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./data:/data
+    mem_limit: 3g
+    restart: unless-stopped
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      garage:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  collector:
+    <<: &collector-service
+      build: .
+      entrypoint: ["wikipulse"]
+      environment:
+        KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+        REDIS_URL: redis://redis:6379/0
+        WIKIPULSE_ARCHIVE_PATH: /data/archive
+        WIKIPULSE_STATE_PATH: /data/state/last_event_id.txt
+        WIKIPULSE_USER_AGENT: "${WIKIPULSE_USER_AGENT:-WikiPulse/0.1 (educational project; configure contact)}"
+      volumes:
+        - ./data:/data
+      depends_on:
+        kafka:
+          condition: service_healthy
+        redis:
+          condition: service_healthy
+    profiles: ["tools"]
+    command: ["--help"]
+
+  live-collector:
+    <<: *collector-service
+    profiles: ["live"]
+    command: ["listen", "--state-file", "/data/state/last_event_id.txt"]
+    restart: unless-stopped
+
+  replay:
+    build: .
+    profiles: ["tools"]
+    entrypoint: ["wikipulse", "replay"]
+    command: ["--help"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      WIKIPULSE_ARCHIVE_PATH: /data/archive
+    volumes:
+      - ./data:/data
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    profiles: ["dashboards"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-wikipulse-local-only}
+      GF_INSTALL_PLUGINS: redis-datasource 2.2.0
+      POSTGRES_USER: ${POSTGRES_USER:-wikipulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run .\scripts\setup.ps1 first}
+      POSTGRES_DB: ${POSTGRES_DB:-wikipulse}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./scripts/prometheus-dashboard.json:/var/lib/grafana/dashboards/wikipulse-live.json:ro
+      - ./scripts/historical-dashboard.json:/var/lib/grafana/dashboards/wikipulse-history.json:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - postgres
+      - redis
+    restart: unless-stopped
+
+  superset-init:
+    <<: &superset-image
+      image: wikipulse-superset:4.1.1
+      build:
+        context: .
+        dockerfile: Dockerfile.superset
+    profiles: ["dashboards"]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        if [ ! -f /app/superset_home/.wikipulse-initialized ]; then
+          python -c '
+        import os
+        import psycopg2
+        uri = os.environ["SQLALCHEMY_DATABASE_URI"].replace("postgresql+psycopg2://", "postgresql://", 1)
+        with psycopg2.connect(uri) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("CREATE SCHEMA IF NOT EXISTS superset_metadata")
+        '
+          superset db upgrade
+          superset fab create-admin \
+            --username "$${SUPERSET_ADMIN_USERNAME}" \
+            --firstname WikiPulse \
+            --lastname Admin \
+            --email admin@wikipulse.local \
+            --password "$${SUPERSET_ADMIN_PASSWORD}"
+          superset init
+          touch /app/superset_home/.wikipulse-initialized
+        fi
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Run .\scripts\setup.ps1 first}
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?Run .\scripts\setup.ps1 first}
+      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER:-wikipulse}:${POSTGRES_PASSWORD:?Run .\scripts\setup.ps1 first}@postgres:5432/${POSTGRES_DB:-wikipulse}?options=-csearch_path%3Dsuperset_metadata
+    volumes:
+      - superset-home:/app/superset_home
+      - ./config/superset_config.py:/app/pythonpath/superset_config.py:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  superset:
+    <<: *superset-image
+    profiles: ["dashboards"]
+    command:
+      - /bin/sh
+      - -ec
+      - exec gunicorn --workers 2 --worker-class gthread --threads 4 --timeout 120 --bind 0.0.0.0:8088 'superset.app:create_app()'
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Run .\scripts\setup.ps1 first}
+      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER:-wikipulse}:${POSTGRES_PASSWORD:?Run .\scripts\setup.ps1 first}@postgres:5432/${POSTGRES_DB:-wikipulse}?options=-csearch_path%3Dsuperset_metadata
+    volumes:
+      - superset-home:/app/superset_home
+      - ./config/superset_config.py:/app/pythonpath/superset_config.py:ro
+    ports:
+      - "8088:8088"
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    mem_limit: 1g
+    restart: unless-stopped
+
+volumes:
+  garage-meta:
+  garage-data:
+  kafka-data:
+  redis-data:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
+  superset-home:
